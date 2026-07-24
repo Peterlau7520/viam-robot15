@@ -1,26 +1,17 @@
+import asyncio
 from viam.robot.client import RobotClient
 from viam.services.vision import VisionClient
 
 # Connect to your robot
 robot = await RobotClient.at_address('robot15-main.ag9khwy6jn.viam.cloud', 'b633fcnkj15twiz7qbuu9rru2nxa2p1x')
 
-# Get the vision service
-vision = VisionClient.from_robot(robot, "vision-1")
+machine = await connect()
+    segmenter = VisionClient.from_robot(machine, "segmenter-1")
 
-# Get detections from the configured camera
-detections = await vision.get_detections_from_camera("cam-1")
+    objects = await segmenter.get_object_point_clouds("cam-1")
+    for obj in objects:
+        g = obj.geometries.geometries[0]          # bounding geometry of the segment
+        c = g.center                               # center point in world coords (mm)
+        print(f"{g.label}: x={c.x:.1f} y={c.y:.1f} z={c.z:.1f}")
 
-# Process each detection
-for detection in detections:
-    # Class name like "square-red" or "rectangle-blue"
-    shape_color = detection.class_name
-    
-    # Bounding box coordinates (x_min, y_min, x_max, y_max)
-    bbox = detection.x_min, detection.y_min, detection.x_max, detection.y_max
-    
-    # Confidence score
-    confidence = detection.confidence
-    
-    print(f"Detected {shape_color} at {bbox} with confidence {confidence}")
-
-await robot.close()
+    await machine.close()
