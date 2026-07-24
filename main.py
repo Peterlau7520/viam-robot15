@@ -18,6 +18,16 @@ async def connect():
     
     return await RobotClient.at_address('robot15-main.ag9khwy6jn.viam.cloud', opts)
 
+async def pick_object(gripper: Gripper):
+    grabbed = await gripper.grab()
+    print(f"gripper-1 grab return value: {grabbed}")
+
+    status = await gripper.is_holding_something()
+    print(f"gripper-1 is_holding_something return value: {status}")
+
+    if not status.is_holding_something:
+        raise RuntimeError("gripper-1 failed to pick up object")
+
 async def main():
     async with await connect() as machine:
         print('Resources:')
@@ -28,10 +38,9 @@ async def main():
         arm_1_return_value = await arm_1.get_end_position()
         print(f"arm-1 get_end_position return value: {arm_1_return_value}")
 
-        # gripper-1
+        # gripper-1: pick object, verify it's held
         gripper_1 = Gripper.from_robot(machine, "gripper-1")
-        gripper_1_return_value = await gripper_1.is_moving()
-        print(f"gripper-1 is_moving return value: {gripper_1_return_value}")
+        await pick_object(gripper_1)
 
         # cam-1
         cam_1 = Camera.from_robot(machine, "cam-1")
