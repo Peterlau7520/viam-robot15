@@ -30,6 +30,26 @@ async def pick_object(gripper: Gripper):
     if not status.is_holding_something:
         raise RuntimeError("gripper-1 failed to pick up object")
 
+# point A, the arm's rest/start position
+POINT_A = PoseInFrame(
+    reference_frame="world",
+    pose=Pose(
+        x=574.9497435618739,
+        y=-55.570324915597766,
+        z=517.5931444491939,
+        o_x=0.046534759760605664,
+        o_y=-0.062078252583740126,
+        o_z=-0.9969858608276104,
+        theta=126.27567483203609,
+    ),
+)
+
+async def move_to_start_pos(motion: Motion):
+    success = await motion.move(component_name="arm-1", destination=POINT_A)
+    print(f"move to start pos success: {success}")
+    if not success:
+        raise RuntimeError("arm-1 failed to move to start pos")
+
 # point B, captured from the arm's end position with object held
 POINT_B = PoseInFrame(
     reference_frame="world",
@@ -67,12 +87,16 @@ async def main():
         arm_1_return_value = await arm_1.get_end_position()
         print(f"arm-1 get_end_position return value: {arm_1_return_value}")
 
+        motion = Motion.from_robot(machine, "builtin")
+
+        # go to start pos first
+        await move_to_start_pos(motion)
+
         # gripper-1: pick object, verify it's held
         gripper_1 = Gripper.from_robot(machine, "gripper-1")
         await pick_object(gripper_1)
 
         # move to point B, then place
-        motion = Motion.from_robot(machine, "builtin")
         await move_to_point_b(motion)
         await place_object(gripper_1)
 
