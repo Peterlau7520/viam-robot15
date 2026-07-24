@@ -7,11 +7,14 @@ from viam.components.arm import Arm
 from viam.components.gripper import Gripper
 from viam.components.camera import Camera
 from viam.services.generic import Generic as GenericService
+from viam.services.motion import Motion
+from viam.proto.common import Pose, PoseInFrame
 
 from viam.proto.component.arm import JointPositions
 from viam.components.switch import Switch
 from viam.services.motion import Motion
 from viam.proto.common import PoseInFrame, Pose
+from viam.services.vision import VisionClient
 
 load_dotenv()
 
@@ -19,9 +22,9 @@ load_dotenv()
 POINT_A = PoseInFrame(
     reference_frame="world",
     pose=Pose(
-        x=574.9497435618739,
-        y=-55.570324915597766,
-        z=517.5931444491939,
+        x=574.9497435618739, #
+        y=-55.570324915597766,# 
+        z=517.5931444491939, #height
         o_x=0.046534759760605664,
         o_y=-0.062078252583740126,
         o_z=-0.9969858608276104,
@@ -63,55 +66,65 @@ async def connect():
     return await RobotClient.at_address('robot15-main.ag9khwy6jn.viam.cloud', opts)
 
 async def discover(
+    machine,
     arm,
+    point_b_joint_values,
     detector=None,
     camera_name="cam-1",
     pan_joint=0,
-    tilt_joint=1,
     pan_min=-35.0,
     pan_max=35.0,
-    tilt_min=-15.0,
-    tilt_max=15.0,
-    tilt_step=10.0,
+    rows=4,
 ):
-    """Raster/boustrophedon scan: sweep pan continuously at each tilt row,
-    stepping tilt between rows, alternating sweep direction (no wasted travel).
-    tilt_joint/tilt_min/tilt_max/tilt_step are placeholders — tune to your
-    arm's actual kinematics and test conservatively given past overcurrent trips.
+    """Raster/boustrophedon scan: sweep pan continuously at each row, while every
+    other joint is interpolated between the arm's current (start) configuration
+    and point_b_joint_values. Since POINT_B sits lower than POINT_A, this rides
+    the tilt/elbow/wrist down toward it row by row — last row lands exactly on
+    POINT_B's configuration, so that pose is guaranteed to be covered by the scan.
     """
-    current = await arm.get_joint_positions()
-    values = list(current.values)
-
-    tilt = tilt_min
+    start_values = list((await arm.get_joint_positions()).values)
     pan_start, pan_end = pan_min, pan_max
 
-    while tilt <= tilt_max:
+    for row in range(rows):
+        t = row / (rows - 1) if rows > 1 else 0.0
+        row_values = [
+            s + (e - s) * t for s, e in zip(start_values, point_b_joint_values)
+        ]
+
         # move to this row's start corner first, fully settled (single move in flight)
-        values[tilt_joint] = tilt
-        values[pan_joint] = pan_start
-        await arm.move_to_joint_positions(JointPositions(values=values))
+        row_values[pan_joint] = pan_start
+        await arm.move_to_joint_positions(JointPositions(values=row_values))
 
         # sweep this row as one continuous move, polling concurrently
-        values[pan_joint] = pan_end
+        row_values[pan_joint] = pan_end
         move_task = asyncio.create_task(
-            arm.move_to_joint_positions(JointPositions(values=values))
+            arm.move_to_joint_positions(JointPositions(values=row_values))
         )
 
         while not move_task.done():
-            # if detector:
-            #     detections = await detector.get_detections_from_camera(camera_name)
-            #     if any(d.confidence > 0.5 for d in detections):
-            #         pos = await arm.get_joint_positions()
-            #         print(f"red object at pan={pos.values[pan_joint]}, tilt={pos.values[tilt_joint]}")
-            #         await arm.stop()
-            #         return pos.values
-            await asyncio.sleep(0.1)
+            vision = VisionClient.from_robot(machine, "vision-1")
+            # Get detections from the configured camera
+            detections = await vision.get_detections_from_camera("cam-1")
+            # Process each detection
+            # for detection in detections:
+            #     # Class name like "square-red" or "rectangle-blue"
+            #     shape_color = detection.class_name
+            #     # Bounding box coordinates (x_min, y_min, x_max, y_max)
+            #     bbox = detection.x_min, detection.y_min, detection.x_max, detection.y_max
+                
+            #     # Confidence score
+            #     confidence = detection.confidence
+            if any(d.confidence > 0.5 for d in detections):
+                pos = await arm.get_joint_positions()
+                print(f"red object at pan={pos.values[pan_joint]}, row={row}")
+                await arm.stop()
+                return pos.values
+            #await asyncio.sleep(0.1)
 
         await move_task
 
-        # next row: raster back the other direction, step tilt
+        # next row: raster back the other direction
         pan_start, pan_end = pan_end, pan_start
-        tilt += tilt_step
 
     return None
 
@@ -146,9 +159,17 @@ async def main():
         arm_1_return_value = await arm_1.get_end_position()
         print(f"arm-1 get_end_position return value: {arm_1_return_value}")
 
-        await(discover(arm_1))
+        # capture point B's joint configuration once, then return to start,
+        # so discover can scan the space between start pos and point B
+        await move_to_point_b(motion)
+        point_b_joint_values = list((await arm_1.get_joint_positions()).values)
+        await move_to_start_pos(motion)
+
+        await discover(machine, arm_1, point_b_joint_values)
 
         await move_to_point_b(motion)
+
+        await machine.close()
 
         # end_switch = Switch.from_robot(machine, "end-position")
         # num_positions, labels = await end_switch.get_number_of_positions()

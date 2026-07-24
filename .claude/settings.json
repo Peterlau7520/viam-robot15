@@ -1,7 +1,14 @@
 {
   "permissions": {
     "allow": [
-      "WebFetch(domain:github.com)"
+      "WebFetch(domain:github.com)",
+      "Bash(grep -rn \"VisionClient\\\\|class Vision\" /Users/apple/.claude/plugins/cache/viam-agent-skills/viam-python/0.1.0/skills/viam-python/references/ 2>/dev/null | head -30)",
+      "Read(//Users/apple/.claude/plugins/cache/viam-agent-skills/viam-python/0.1.0/skills/viam-python/references/**)",
+      "Bash(grep -n \"vision\" -i /Users/apple/.claude/plugins/cache/viam-agent-skills/viam-python/0.1.0/skills/viam-python/references/*.md | head -40)",
+      "Bash(python3 -c \"import viam.services.vision as v; print\\([n for n in dir\\(v\\) if 'ision' in n or 'lient' in n]\\)\")",
+      "Bash(pip3 show *)",
+      "Bash(./.venv/bin/python3 -c \"import viam.services.vision as v; print\\([n for n in dir\\(v\\) if 'ision' in n or 'lient' in n or n=='Vision']\\)\")",
+      "Bash(./.venv/bin/python3 -c ' *)"
     ]
   }
 }
