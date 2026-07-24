@@ -1,0 +1,12 @@
+dnspython==2.8.0
+googleapis-common-protos==1.75.0
+grpclib==0.4.9
+h2==4.4.0
+hpack==4.2.0
+hyperframe==6.1.0
+multidict==6.7.1
+protobuf==6.33.5
+pymongo==4.17.0
+python-dotenv==1.2.2
+typing_extensions==4.16.0
+viam-sdk==0.79.2
