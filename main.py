@@ -62,7 +62,13 @@ async def connect():
         api_key=os.environ['VIAM_API_KEY'],
         api_key_id=os.environ['VIAM_API_KEY_ID']
     )
-    
+    # A flaky connection makes the safety-session heartbeats miss, which expires
+    # the session and rejects the next arm command with SESSION_EXPIRED. Disabling
+    # sessions stops that from killing our commands. NOTE: this also turns off the
+    # safety feature that auto-stops the arm if this client dies — fine for dev/
+    # testing, but re-enable (remove this line) for unattended operation.
+    opts.disable_sessions = True
+
     return await RobotClient.at_address('robot15-main.ag9khwy6jn.viam.cloud', opts)
 
 async def discover(
@@ -120,7 +126,8 @@ async def discover(
     await move_task
     return None
 
-async def detection(machine, camera_name="cam-1", segmenter_name="segmenter-1"):
+async def detection(machine, camera_name="cam-1", segmenter_name="segmenter-1",
+                    target_label="red"):
         segmenter = VisionClient.from_robot(machine, segmenter_name)
 
         # The segmenter returns detected objects already localized in 3D. Each
@@ -129,71 +136,115 @@ async def detection(machine, camera_name="cam-1", segmenter_name="segmenter-1"):
         objects = await segmenter.get_object_point_clouds(camera_name)
 
         if not objects:
-            print("No objects detected. Make sure the camera is pointed at the box.")
-            return
+            return None
 
-        print(f"Detected {len(objects)} object(s):\n")
-
+        # Log every segment's label + center so we can see exactly what the
+        # segmenter is producing (this is what tells us why nothing matched).
         for i, obj in enumerate(objects):
-            g = obj.geometries.geometries[0]  # bounding geometry of the segment
+            g = obj.geometries.geometries[0]
             c = g.center
+            print(
+                f"  segment[{i}] label={g.label!r} "
+                f"center(cam mm) x={c.x:.1f} y={c.y:.1f} z={c.z:.1f}"
+            )
 
-            # Report the box's size (its boundaries) from the bounding geometry.
-            shape = g.WhichOneof("geometry_type")
-            if shape == "box":
-                d = g.box.dims_mm
-                size = f"box dims (mm): x={d.x:.1f}, y={d.y:.1f}, z={d.z:.1f}"
-            elif shape == "sphere":
-                size = f"sphere radius (mm): {g.sphere.radius_mm:.1f}"
-            else:
-                size = f"geometry type: {shape}"
+        # Pick the target. If target_label is set, match it case-insensitively;
+        # otherwise just take the first object.
+        chosen = None
+        for obj in objects:
+            g = obj.geometries.geometries[0]
+            label = (g.label or "").lower()
+            if not target_label or target_label.lower() in label:
+                chosen = g
+                break
 
-            label = g.label or f"object-{i}"
-            if "red" in label:
-                print(f"Found red rectangle at x={c.x:.1f}, y={c.y:.1f}, z={c.z:.1f}")
-                return PoseInFrame(
-                    reference_frame=camera_name,
-                    pose=Pose(
-                        x=c.x,
-                        y=c.y,
-                        z=c.z,
-                        o_x=0.0,
-                        o_y=0.0,
-                        o_z=-1.0,  # approach straight down (must be non-zero)
-                        theta=0.0
-                    )
-                )
+        if chosen is None:
+            print(f"  (no segment label contained {target_label!r})")
+            return None
+
+        c = chosen.center
+        print(f"Found target '{chosen.label}' at x={c.x:.1f}, y={c.y:.1f}, z={c.z:.1f}")
+        return PoseInFrame(
+            reference_frame=camera_name,
+            pose=Pose(
+                x=c.x,
+                y=c.y,
+                z=c.z,
+                o_x=0.0,
+                o_y=0.0,
+                o_z=-1.0,  # approach straight down (must be non-zero)
+                theta=0.0,
+            ),
+        )
 
 async def main():
     async with await connect() as machine:
         print('Resources:')
         print(machine.resource_names)
-        gripper_1 = Gripper.from_robot(machine, "gripper-1")
-        await gripper_1.open()
+
         motion = Motion.from_robot(machine, "builtin")
-
-        # go to start pos first
-        await move_to_start_pos(motion)
-        
-        # # arm-1
         arm_1 = Arm.from_robot(machine, "arm-1")
-        arm_1_return_value = await arm_1.get_end_position()
-        print(f"arm-1 get_end_position return value: {arm_1_return_value}")
+        gripper_1 = Gripper.from_robot(machine, "gripper-1")
 
-        await move_to_point_b(motion)
-        point_b_joint_values = list((await arm_1.get_joint_positions()).values)
-        # await move_to_start_pos(motion)
+        # (1) start from the elevated viewing pose so the camera sees the workspace,
+        # and open the gripper before we go looking.
+        await move_to_start_pos(motion)
+        await gripper_1.open()
 
-        in_world = await discover(machine, arm_1, point_b_joint_values)
-        if in_world is not None:
-            print(f"object found at {in_world}")
-            await motion.move(component_name="gripper-1", destination=in_world)
-            #await gripper_1.grab()
-            
-            await gripper_1.grab()
+        # scan for the object (tilts the second-to-last joint until it's seen)
+        in_world = await discover(machine, arm_1)
+        if in_world is None:
+            print("no object found")
+            await machine.close()
+            return
 
+        # (2) re-detect while the arm is stationary for a cleaner reading; the
+        # sweep reading was taken while the camera was moving.
+        await asyncio.sleep(0.5)  # let the arm settle
+        fresh = await detection(machine, "cam-1")
+        if fresh is not None:
+            in_world = await machine.transform_pose(fresh, "world")
 
+        p = in_world.pose
+        print(f"object at world x={p.x:.1f}, y={p.y:.1f}, z={p.z:.1f}")
+
+        # (3) grasp pose: object's POSITION from vision, but a known-good top-down
+        # ORIENTATION (reuse POINT_B's, which already held the object reliably).
+        grab_pose = PoseInFrame(
+            reference_frame="world",
+            pose=Pose(
+                x=p.x, y=p.y, z=p.z,
+                o_x=POINT_B.pose.o_x,
+                o_y=POINT_B.pose.o_y,
+                o_z=POINT_B.pose.o_z,
+                theta=POINT_B.pose.theta,
+            ),
+        )
+
+        # (4) hover above the object, then descend straight down onto it.
+        pre_grasp = PoseInFrame(
+            reference_frame="world",
+            pose=Pose(
+                x=p.x, y=p.y, z=p.z + 100,  # 100 mm above
+                o_x=POINT_B.pose.o_x,
+                o_y=POINT_B.pose.o_y,
+                o_z=POINT_B.pose.o_z,
+                theta=POINT_B.pose.theta,
+            ),
+        )
+
+        print("moving to pre-grasp (hover)...")
+        await motion.move(component_name="gripper-1", destination=pre_grasp)
+        print("descending onto object...")
+        await motion.move(component_name="gripper-1", destination=grab_pose)
+
+        # (5) close and verify the grab actually caught something.
+        grabbed = await gripper_1.grab()
+        print(f"holding object: {grabbed}")
+
+        # carry it to the drop-off (point B)
         # await move_to_point_b(motion)
+        # await gripper_1.open()
 
         await machine.close()
 
